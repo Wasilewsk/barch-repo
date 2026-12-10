@@ -1,0 +1,114 @@
+name: Repository
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm base-devel git
+          useradd -m builder
+          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
+
+      - name: Fetch the PKGBUILDs
+        run: git clone --depth 1 https://github.com/Wasilewsk/barch-packages /tmp/barch-packages
+
+      - name: Build the packages
+        run: |
+          mkdir -p x86_64
+          for dir in /tmp/barch-packages/*/; do
+            test -f "$dir/PKGBUILD" || continue
+            echo "::group::build $dir"
+            chown -R builder "$dir"
+            ( cd "$dir" && su builder -c "cd '$PWD' && makepkg -s --noconfirm" )
+            cp "$dir"*.pkg.tar.zst x86_64/
+            echo "::endgroup::"
+          done
+
+      - name: Write the database
+        run: |
+          cd x86_64
+          if compgen -G '*.pkg.tar.zst' > /dev/null; then
+            repo-add -n -R barch.db.tar.zst ./*.pkg.tar.zst
+          else
+            # No package yet: publish an empty but valid database.
+            repo-add -n barch.db.tar.zst
+          fi
+          ls -l
+
+      - name: Write the index page
+        run: |
+          {
+            echo '<!doctype html>'
+            echo '<meta charset="utf-8">'
+            echo '<title>barch packages</title>'
+            echo '<h1>barch packages</h1>'
+            echo '<p>Add this to /etc/pacman.conf:</p>'
+            echo '<pre>[barch]'
+            echo 'SigLevel = Optional TrustAll'
+            echo 'Server = https://wasilewsk.github.io/barch-repo/x86_64</pre>'
+            echo '<ul>'
+            ls x86_64 | grep -E '\.pkg\.tar\.zst$' | sed 's#.*#<li><a href="x86_64/&">&</a></li>#'
+            echo '</ul>'
+          } > index.html
+
+      - name: Publish to the gh-pages branch
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global --add safe.directory '*'
+          rm -rf /tmp/publish
+          remote="https://x-access-token:$TOKEN@github.com/${{ github.repository }}.git"
+          if git clone --quiet --branch gh-pages --depth 1 "$remote" /tmp/publish; then
+            echo "adding to the published branch"
+          else
+            mkdir -p /tmp/publish
+            git -C /tmp/publish init --quiet
+          fi
+          cp -r index.html x86_64 /tmp/publish/
+          cd /tmp/publish
+          git config user.name 'barch bot'
+          git config user.email 'bot@barch.invalid'
+          git checkout --quiet -B gh-pages
+          git add -A
+          git commit --quiet -m "repository: $(date -u +%Y-%m-%dT%H:%MZ)" || echo "nothing new to publish"
+          git push --quiet "$remote" gh-pages
+
+  pages:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Serve Pages from the gh-pages branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh api -X POST "repos/${{ github.repository }}/pages" \
+               -f 'source[branch]=gh-pages' -f 'source[path]=/' > /dev/null 2>&1; then
+            echo "Pages is on."
+          elif gh api -X PUT "repos/${{ github.repository }}/pages" \
+               -f 'source[branch]=gh-pages' -f 'source[path]=/' > /dev/null 2>&1; then
+            echo "Pages is on."
+          else
+            echo "::notice::Turn Pages on by hand: Settings, Pages, gh-pages branch, folder /."
+          fi
